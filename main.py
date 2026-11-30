@@ -12,7 +12,7 @@ App 上傳：
   GET  /export/vlogs.zip            全部影片＋CSV 打包
   GET  /docs                        FastAPI 自動產生的 API 文件
 
-隱私：公開匯出時 GPS 四捨五入到小數 2 位（約 1 公里）。
+隱私：公開匯出時 GPS 四捨五入到小數 2 位（約 1 公里），「與神對話」prayer 欄位隱藏。
 帶上 ?key=<WRITE_KEY> 才會拿到原始精度。
 """
 
@@ -89,17 +89,21 @@ class EntryIn(BaseModel):
     social: Literal["alone", "others"]
     place: str
     note: str = ""
+    scripture: str = ""  # 默想經文（公開）
+    prayer: str = ""  # 與神對話（私密：公開匯出時隱藏，帶 ?key= 才看得到）
     lat: Optional[float] = Field(default=None, ge=-90, le=90)
     lng: Optional[float] = Field(default=None, ge=-180, le=180)
     gps_accuracy_m: Optional[float] = None
     video_file: Optional[str] = None
+    media_type: Optional[Literal["vlog1s", "vlog3s", "video", "photo"]] = None  # 1 秒 vlog／3 秒／長影片／照片
+    media_bytes: Optional[int] = None  # 超過 15 MB 的長影片只存手機，不上傳
     is_fake: bool = False  # 測試用假資料會標 True
 
 
 EXPORT_COLS = [
     "id", "created_at_utc", "local_time", "tz", "tz_offset_min", "hours_from_taiwan", "slot",
     "source", "prompted_at_utc", "response_delay_min", "mood", "fatigue", "social", "place",
-    "note", "lat", "lng", "gps_accuracy_m", "has_vlog", "vlog_url", "is_fake",
+    "note", "scripture", "prayer", "lat", "lng", "gps_accuracy_m", "media_type", "media_bytes", "has_vlog", "vlog_url", "is_fake",
 ]
 
 
@@ -121,6 +125,7 @@ def to_public(doc: dict, precise: bool) -> dict:
         delay = round((doc["created_at_utc"] - doc["prompted_at_utc"]).total_seconds() / 60, 1)
     out["response_delay_min"] = delay
     if not precise:
+        out["prayer"] = "（私密）" if out.get("prayer") else ""
         for k in ("lat", "lng"):
             if out.get(k) is not None:
                 out[k] = round(out[k], 2)
@@ -214,7 +219,16 @@ def export_csv(key: str | None = None, include_fake: bool = Query(True)):
 
 
 def _vlog_ext(content_type: str) -> str:
-    return ".mov" if "quicktime" in (content_type or "") else ".mp4"
+    ct = content_type or ""
+    if "quicktime" in ct:
+        return ".mov"
+    if "jpeg" in ct or "jpg" in ct:
+        return ".jpg"
+    if "heic" in ct:
+        return ".heic"
+    if "png" in ct:
+        return ".png"
+    return ".mp4"
 
 
 @app.get("/export/vlogs/{entry_id}")
@@ -266,13 +280,53 @@ PLACE_LABEL = {
 }
 
 
+MAP_JS = r'''
+const color = m => ['#B91C1C','#EA580C','#A3A3A3','#65A30D','#15803D'][m-1] || '#666';
+const esc = t => String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+// 跨太平洋（例如台北 → 多倫多）時，把西半球經度 +360，路線就走太平洋，不會繞過歐洲
+const lngs = pts.map(p => p.lng);
+const shift = pts.length > 0 && Math.max(...lngs) - Math.min(...lngs) > 180;
+const X = lng => (shift && lng < 0 ? lng + 360 : lng);
+const west = shift ? 0 : -180, east = west + 360;
+// 最小縮放：讓整張世界地圖剛好撐滿寬度，縮到底也不會出現好幾張並排
+const el = document.getElementById('map');
+const minZoom = Math.max(1, Math.ceil(Math.log2(el.clientWidth / 256)));
+const map = L.map('map', {minZoom, maxBounds: [[-85, west], [85, east]], maxBoundsViscosity: 1.0, worldCopyJump: false})
+  .setView([30, west + 180], minZoom);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {minZoom, maxZoom: 16, attribution: '© OpenStreetMap'}).addTo(map);
+if (pts.length) {
+  const latlngs = pts.map(p => [p.lat, X(p.lng)]);
+  L.polyline(latlngs, {color: '#2F6FEB', weight: 2, opacity: .5, dashArray: '4 6'}).addTo(map);
+  // 同一個位置（約 1 公里內）的多筆合成一個點，點上顯示筆數，點開看每一筆
+  const groups = new Map();
+  pts.forEach(p => { const k = p.lat + ',' + p.lng; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(p); });
+  groups.forEach(g => {
+    const avg = Math.round(g.reduce((s, p) => s + p.mood, 0) / g.length);
+    const m = L.circleMarker([g[0].lat, X(g[0].lng)], {radius: g.length > 1 ? 11 : 7, color: '#fff', weight: 2, fillColor: color(avg), fillOpacity: .95});
+    m.bindPopup('<b>' + g.length + ' 筆</b>（' + g[0].lat + ', ' + g[0].lng + '）<br>' +
+      g.map(p => esc(p.t) + '｜心情 ' + p.mood + (p.note ? '｜' + esc(p.note) : '')).join('<br>'));
+    if (g.length > 1) m.bindTooltip(String(g.length), {permanent: true, direction: 'center', className: 'cnt'});
+    m.addTo(map);
+  });
+  map.fitBounds(latlngs, {padding: [30, 30], maxZoom: 10});
+}
+'''
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     rows = [to_public(d, False) for d in load_entries(True)]
     esc = html.escape
     trs = []
     for r in reversed(rows):
-        vlog = f'<a href="{r["vlog_url"]}" target="_blank">▶︎</a>' if r["vlog_url"] else "—"
+        icon = {"photo": "📷", "video": "🎬"}.get(r.get("media_type") or "", "▶︎")
+        if r["vlog_url"]:
+            vlog = f'<a href="{r["vlog_url"]}" target="_blank">{icon}</a>'
+        elif r.get("media_type") == "video":
+            vlog = "🎬 只存手機"
+        else:
+            vlog = "—"
+        gps = f"{r['lat']:.2f},<br>{r['lng']:.2f}" if r.get("lat") is not None and r.get("lng") is not None else "—"
         trs.append(
             "<tr>"
             f"<td>{esc(str(r['local_time']))}<br><small>{esc(str(r['tz']))} ({r['hours_from_taiwan']:+g}h)</small></td>"
@@ -280,7 +334,8 @@ def index():
             f"<td>{FATIGUE_EMOJI.get(r['fatigue'], r['fatigue'])} {r['fatigue']}</td>"
             f"<td>{'👥' if r['social'] == 'others' else '🚶'}</td>"
             f"<td>{esc(PLACE_LABEL.get(r['place'], str(r['place'])))}</td>"
-            f"<td>{esc(r['note'] or '')}</td>"
+            f"<td>{esc(r['note'] or '')}{('<br><small>📖 ' + esc(r['scripture']) + '</small>') if r.get('scripture') else ''}{'<br><small>🙏（私密）</small>' if r.get('prayer') else ''}</td>"
+            f"<td><small>{gps}</small></td>"
             f"<td>{vlog}</td>"
             f"<td>{'🧪' if r['is_fake'] else ''}</td>"
             "</tr>"
@@ -293,6 +348,7 @@ def index():
         if r["lat"] is not None
     ]
     n_vlog = sum(1 for r in rows if r["has_vlog"])
+    n_gps = len(points)
     page = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>EmoGo 旅行日記 — 資料匯出</title>
@@ -307,11 +363,13 @@ h1{{margin:.2em 0}} .sub{{color:#6B7280}}
 table{{width:100%;border-collapse:collapse;background:#fff;border-radius:14px;overflow:hidden;font-size:14px}}
 th,td{{padding:8px 10px;border-bottom:1px solid #EEE;text-align:left;vertical-align:top}}
 th{{background:#FBFAF7}} small{{color:#6B7280}}
+.leaflet-tooltip.cnt{{background:transparent;border:0;box-shadow:none;color:#fff;font-weight:700;font-size:12px;padding:0}}
+.leaflet-tooltip.cnt::before{{display:none}}
 </style></head><body><main>
 <h1>EmoGo 旅行日記 🌏</h1>
-<p class="sub">經驗取樣（每天 3 次）：心情、疲勞、社交情境、地點類型、1 秒影片、GPS。
+<p class="sub">經驗取樣（每天 3 次）：心情、疲勞、社交情境、地點類型、vlog（1 秒／3 秒）或照片、GPS。
 台北 → 首爾 → 溫哥華 → 多倫多 → 奧蘭多，2026/11/29 – 12/9。<br>
-目前 {len(rows)} 筆紀錄、{n_vlog} 支影片。公開資料的 GPS 已四捨五入到約 1 公里。</p>
+目前 {len(rows)} 筆紀錄、{n_vlog} 個照片／影片、{n_gps} 筆 GPS。公開資料的 GPS 已四捨五入到約 1 公里。</p>
 <div class="links">
 <a href="/export/entries.csv">下載 CSV</a>
 <a href="/export/entries.json">下載 JSON</a>
@@ -319,22 +377,12 @@ th{{background:#FBFAF7}} small{{color:#6B7280}}
 <a class="g" href="/docs">API 文件</a>
 </div>
 <div id="map"></div>
-<table><thead><tr><th>當地時間</th><th>心情</th><th>疲勞</th><th>社交</th><th>地點</th><th>一句話</th><th>影片</th><th></th></tr></thead>
-<tbody>{''.join(trs) or '<tr><td colspan=8>還沒有資料</td></tr>'}</tbody></table>
+<table><thead><tr><th>當地時間</th><th>心情</th><th>疲勞</th><th>社交</th><th>地點</th><th>一句話</th><th>GPS</th><th>照片／影片</th><th></th></tr></thead>
+<tbody>{''.join(trs) or '<tr><td colspan=9>還沒有資料</td></tr>'}</tbody></table>
 <p class="sub"><small>🧪 = 測試用假資料</small></p>
 </main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const pts = {json.dumps(points, ensure_ascii=False)};
-const map = L.map('map').setView([30, 0], 2);
-L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{maxZoom: 12, attribution: '© OpenStreetMap'}}).addTo(map);
-const color = m => ['#B91C1C','#EA580C','#A3A3A3','#65A30D','#15803D'][m-1] || '#666';
-const latlngs = pts.map(p => [p.lat, p.lng]);
-if (latlngs.length) {{
-  L.polyline(latlngs, {{color:'#2F6FEB', weight:2, opacity:.5, dashArray:'4 6'}}).addTo(map);
-  pts.forEach(p => L.circleMarker([p.lat,p.lng], {{radius:7, color:'#fff', weight:2, fillColor:color(p.mood), fillOpacity:.95}})
-    .bindPopup(`${{p.t}}<br>心情 ${{p.mood}}<br>${{p.note.replace(/</g,'&lt;')}}`).addTo(map));
-  map.fitBounds(latlngs, {{padding:[30,30]}});
-}}
-</script></body></html>"""
+""" + MAP_JS + """</script></body></html>"""
     return HTMLResponse(page)
