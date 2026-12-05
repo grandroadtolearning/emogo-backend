@@ -23,6 +23,7 @@ import html
 import io
 import os
 import zipfile
+from urllib.parse import quote
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
@@ -36,6 +37,10 @@ from pymongo import MongoClient
 MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://localhost:27017")
 DB_NAME = os.environ.get("DB_NAME", "emogo")
 WRITE_KEY = os.environ.get("WRITE_KEY", "")  # 空字串 = 不檢查（只建議本機測試用）
+# 查看密碼：總覽頁和所有匯出都要帶 ?key=VIEW_KEY（或 WRITE_KEY）才看得到。
+# 預設上鎖（還沒設 VIEW_KEY 時，只有 WRITE_KEY 能看）；PUBLIC_EXPORT=1 才會公開。
+VIEW_KEY = os.environ.get("VIEW_KEY", "")
+REQUIRE_VIEW = os.environ.get("PUBLIC_EXPORT", "") != "1"
 MAX_VLOG_BYTES = 15 * 1024 * 1024
 
 app = FastAPI(
@@ -67,6 +72,17 @@ def vlogs_col():
 def require_key(x_api_key: str = Header(default="")):
     if WRITE_KEY and x_api_key != WRITE_KEY:
         raise HTTPException(status_code=401, detail="bad or missing X-API-Key")
+
+
+def can_view(key: str | None) -> bool:
+    if key and key in {k for k in (VIEW_KEY, WRITE_KEY) if k}:
+        return True
+    return not REQUIRE_VIEW
+
+
+def require_view(key: str | None = Query(None)):
+    if not can_view(key):
+        raise HTTPException(status_code=401, detail="需要查看密碼：在網址後面加上 ?key=…")
 
 
 def full_precision(key: str | None) -> bool:
@@ -192,7 +208,7 @@ def delete_fake():
 
 # ---------- 匯出 API ----------
 
-@app.get("/export/entries.json")
+@app.get("/export/entries.json", dependencies=[Depends(require_view)])
 def export_json(key: str | None = None, include_fake: bool = Query(True)):
     precise = full_precision(key)
     rows = [to_public(d, precise) for d in load_entries(include_fake)]
@@ -208,7 +224,7 @@ def _csv(rows: list[dict]) -> str:
     return "﻿" + buf.getvalue()
 
 
-@app.get("/export/entries.csv")
+@app.get("/export/entries.csv", dependencies=[Depends(require_view)])
 def export_csv(key: str | None = None, include_fake: bool = Query(True)):
     rows = [to_public(d, full_precision(key)) for d in load_entries(include_fake)]
     return Response(
@@ -231,7 +247,7 @@ def _vlog_ext(content_type: str) -> str:
     return ".mp4"
 
 
-@app.get("/export/vlogs/{entry_id}")
+@app.get("/export/vlogs/{entry_id}", dependencies=[Depends(require_view)])
 def export_vlog(entry_id: str):
     doc = entries_col().find_one({"id": entry_id})
     if not doc or not doc.get("vlog_file_id"):
@@ -247,7 +263,7 @@ def export_vlog(entry_id: str):
     )
 
 
-@app.get("/export/vlogs.zip")
+@app.get("/export/vlogs.zip", dependencies=[Depends(require_view)])
 def export_vlogs_zip(key: str | None = None, include_fake: bool = Query(True)):
     docs = load_entries(include_fake)
     buf = io.BytesIO()
@@ -313,15 +329,31 @@ if (pts.length) {
 '''
 
 
+LOCKED_PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>EmoGo — 需要查看密碼</title>
+<style>body{font-family:-apple-system,system-ui,"PingFang TC",sans-serif;background:#F6F4EF;color:#1F2430;
+display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+form{background:#fff;padding:28px;border-radius:16px;border:1px solid #E5E1D8;max-width:320px;width:90%}
+input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #E5E1D8;border-radius:10px;font-size:15px;margin:12px 0}
+button{width:100%;padding:11px;border:0;border-radius:10px;background:#2F6FEB;color:#fff;font-size:15px}
+p{color:#6B7280;font-size:14px;margin:6px 0 0}</style></head><body>
+<form method="get" action="/"><b>EmoGo 旅行日記 🔒</b><p>這是私人資料，請輸入查看密碼。</p>
+<input name="key" type="password" placeholder="查看密碼" autofocus><button>查看</button>{MSG}</form></body></html>"""
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(key: str | None = None):
+    if not can_view(key):
+        msg = '<p style="color:#C2410C">密碼不對，請再試一次。</p>' if key else ""
+        return HTMLResponse(LOCKED_PAGE.replace("{MSG}", msg), status_code=401)
+    q = f"?key={quote(key)}" if key else ""  # 頁面上的連結都帶著密碼
     rows = [to_public(d, False) for d in load_entries(True)]
     esc = html.escape
     trs = []
     for r in reversed(rows):
         icon = {"photo": "📷", "video": "🎬"}.get(r.get("media_type") or "", "▶︎")
         if r["vlog_url"]:
-            vlog = f'<a href="{r["vlog_url"]}" target="_blank">{icon}</a>'
+            vlog = f'<a href="{r["vlog_url"]}{q}" target="_blank">{icon}</a>'
         elif r.get("media_type") == "video":
             vlog = "🎬 只存手機"
         else:
@@ -371,9 +403,9 @@ th{{background:#FBFAF7}} small{{color:#6B7280}}
 台北 → 首爾 → 溫哥華 → 多倫多 → 奧蘭多，2026/11/29 – 12/9。<br>
 目前 {len(rows)} 筆紀錄、{n_vlog} 個照片／影片、{n_gps} 筆 GPS。公開資料的 GPS 已四捨五入到約 1 公里。</p>
 <div class="links">
-<a href="/export/entries.csv">下載 CSV</a>
-<a href="/export/entries.json">下載 JSON</a>
-<a href="/export/vlogs.zip">下載全部影片（zip）</a>
+<a href="/export/entries.csv{q}">下載 CSV</a>
+<a href="/export/entries.json{q}">下載 JSON</a>
+<a href="/export/vlogs.zip{q}">下載全部影片（zip）</a>
 <a class="g" href="/docs">API 文件</a>
 </div>
 <div id="map"></div>

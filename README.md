@@ -30,6 +30,9 @@ Derived on export: `hours_from_taiwan` (jet-lag proxy), `response_delay_min` (no
 | GET | `/health` | DB ping |
 | GET | `/docs` | Swagger UI |
 
+**Access control:** all export endpoints and the overview page require `?key=<VIEW_KEY>` (or `WRITE_KEY`).
+They are locked by default; set `PUBLIC_EXPORT=1` only if the data should be public.
+
 Export options: `?include_fake=false` drops test data. Public exports round GPS to 2 decimals (~1 km);
 `?key=<WRITE_KEY>` returns exact coordinates.
 
